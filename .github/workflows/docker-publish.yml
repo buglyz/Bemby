@@ -1,71 +1,90 @@
 name: Publish Docker image
 
 on:
-  release:
-    types: [published]   # fires when a GitHub release is published (stable tags only)
   push:
+    branches:
+      - main
     tags:
-      - 'dev-*'          # dev builds via direct tag push only
-      - 'v*-beta*'       # beta builds via direct tag push only
+      - 'v*'
+      - 'dev-*'
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Image tag override (e.g. v0.9.29, dev-v0.9.29-1, or v0.9.29-beta.1)'
+        description: 'Optional image tag override (e.g. v1.0.0, dev-v1.0.0-1, or v1.0.0-beta.1)'
         required: false
 
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  # Resolve the tag once so both build jobs use identical values
+  # Resolve image name, version tag, and channel once so build and merge stay consistent
   meta:
     runs-on: ubuntu-latest
     outputs:
       semver: ${{ steps.resolve.outputs.semver }}
       channel: ${{ steps.resolve.outputs.channel }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
       ghcr_image: ${{ steps.ghcr.outputs.image }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Compute GHCR image name
         id: ghcr
-        # GHCR requires a lowercase owner; ${VAR,,} lowercases it defensively
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/bemby" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          # GHCR requires a lowercase owner name
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/bemby" >> "${GITHUB_OUTPUT}"
 
-      - name: Resolve image tag
+      - name: Resolve image tags
         id: resolve
         env:
-          # release events don't populate GITHUB_REF_NAME with the tag reliably,
-          # so read the tag straight from the release payload when present
           INPUT_TAG: ${{ github.event.inputs.tag }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          set -euo pipefail
+          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
+          PKG_VERSION="$(node -p "require('./backend/package.json').version")"
+
           if [ -n "${INPUT_TAG}" ]; then
             TAG="${INPUT_TAG}"
           elif [ -n "${RELEASE_TAG}" ]; then
             TAG="${RELEASE_TAG}"
-          else
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${PKG_VERSION}"
           fi
+
           if [ -z "${TAG}" ]; then
             echo "::error::Could not resolve an image tag" >&2
             exit 1
           fi
-          # dev-*   → dev channel, keep tag as-is (no v-strip)
-          # *beta*  → beta channel, strip v prefix
-          # anything else → latest channel, strip v prefix
+
+          # dev-* -> dev channel; *beta* -> beta channel; otherwise -> latest channel
           if [[ "${TAG}" == dev-* ]]; then
-            echo "semver=${TAG}" >> "$GITHUB_OUTPUT"
-            echo "channel=dev" >> "$GITHUB_OUTPUT"
+            SEMVER="${TAG}"
+            CHANNEL="dev"
           elif [[ "${TAG}" == *beta* ]]; then
-            echo "semver=${TAG#v}" >> "$GITHUB_OUTPUT"
-            echo "channel=beta" >> "$GITHUB_OUTPUT"
+            SEMVER="${TAG#v}"
+            CHANNEL="beta"
           else
-            echo "semver=${TAG#v}" >> "$GITHUB_OUTPUT"
-            echo "channel=latest" >> "$GITHUB_OUTPUT"
+            SEMVER="${TAG#v}"
+            CHANNEL="latest"
           fi
 
-  # Build each platform natively -- no QEMU
+          echo "semver=${SEMVER}" >> "${GITHUB_OUTPUT}"
+          echo "channel=${CHANNEL}" >> "${GITHUB_OUTPUT}"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+
+  # Build each architecture natively on GitHub-hosted runners without QEMU
   build:
     needs: meta
     permissions:
       contents: read
-      packages: write   # push to GHCR with the built-in GITHUB_TOKEN
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -83,12 +102,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -103,29 +116,22 @@ jobs:
           platforms: ${{ matrix.platform }}
           push: true
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/bemby:${{ needs.meta.outputs.semver }}-${{ matrix.suffix }}
             ${{ needs.meta.outputs.ghcr_image }}:${{ needs.meta.outputs.semver }}-${{ matrix.suffix }}
           cache-from: type=gha,scope=${{ matrix.suffix }}
-          cache-to:   type=gha,scope=${{ matrix.suffix }},mode=max
+          cache-to: type=gha,scope=${{ matrix.suffix }},mode=max
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.meta.outputs.semver }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-  # Merge the two platform images into a single multi-arch manifest
+  # Merge per-platform images into a multi-arch manifest on GHCR
   merge:
     needs: [meta, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write   # push the GHCR manifest with the built-in GITHUB_TOKEN
+      packages: write
     steps:
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -137,17 +143,16 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Create and push multi-platform manifests
+        env:
+          GHCR_IMG: ${{ needs.meta.outputs.ghcr_image }}
+          VER: ${{ needs.meta.outputs.semver }}
+          CHANNEL: ${{ needs.meta.outputs.channel }}
+          SHORT_SHA: ${{ needs.meta.outputs.short_sha }}
         run: |
-          DH_IMG="${{ secrets.DOCKERHUB_USERNAME }}/bemby"
-          GHCR_IMG="${{ needs.meta.outputs.ghcr_image }}"
-          VER="${{ needs.meta.outputs.semver }}"
-          CHANNEL="${{ needs.meta.outputs.channel }}"
-          # Always push the versioned tag + the channel alias (latest / beta / dev)
-          # to both registries. Per-platform tags were pushed to both in the build job.
-          for IMG in "${DH_IMG}" "${GHCR_IMG}"; do
-            docker buildx imagetools create \
-              -t "${IMG}:${VER}" \
-              -t "${IMG}:${CHANNEL}" \
-              "${IMG}:${VER}-amd64" \
-              "${IMG}:${VER}-arm64"
-          done
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "${GHCR_IMG}:${VER}" \
+            -t "${GHCR_IMG}:${CHANNEL}" \
+            -t "${GHCR_IMG}:sha-${SHORT_SHA}" \
+            "${GHCR_IMG}:${VER}-amd64" \
+            "${GHCR_IMG}:${VER}-arm64"
